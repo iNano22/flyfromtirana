@@ -16,7 +16,7 @@ from src.formatter import load_template
 from src.growth import join_link
 from src.guides import load_guides
 from src.photos import ASSETS_DIR
-from src.website import (build_offers, build_site, city_label, country_code, load_site_template, main,
+from src.website import (build_offers, build_site, city_label, country_code, hide_partner_links, load_site_template, main,
                          render_guide_page, render_privacy, render_site, site_guides)
 from tests.conftest import NOW, make_quote, seed_history, with_tours
 
@@ -192,6 +192,40 @@ def test_build_site_writes_files_and_handles_an_empty_database(config):
     assert "Ende nuk ka çmime" in page
     assert '<li class="row' not in page and "Përditësuar" not in page
     assert 'class="board"' not in page                     # no prices, no board at the top
+
+
+def test_partner_links_are_out_of_the_plain_html_and_a_script_puts_them_back():
+    page = ('<html><body>'
+            '<a href="/milan/">Milano</a>'
+            '<a class="book" href="https://tp.media/r?marker=1.website&amp;u=x" target="_blank" rel="noopener sponsored">Rezervo</a>'
+            '<a rel="noopener sponsored" target="_blank" href="https://airalo.tp.st/abc">eSIM</a>'
+            '<a target="_blank" rel="noopener sponsored">trip box, address set later</a>'
+            '<a href="https://wa.me/?text=hi" rel="noopener">WhatsApp</a>'
+            '</body></html>')
+    hidden = hide_partner_links(page)
+    # A crawler reading the HTML finds no partner address in any href...
+    assert 'href="https://tp.media' not in hidden and 'href="https://airalo' not in hidden
+    assert 'data-go="https://tp.media/r?marker=1.website&amp;u=x"' in hidden
+    assert '<a rel="noopener sponsored" target="_blank" data-go="https://airalo.tp.st/abc">' in hidden
+    # ...the site's own links and the other outside links are as they were...
+    assert '<a href="/milan/">Milano</a>' in hidden and 'href="https://wa.me/?text=hi"' in hidden
+    assert '<a target="_blank" rel="noopener sponsored">trip box' in hidden
+    # ...and the script that puts the addresses back sits after the last link, before </body>.
+    assert hidden.index("a[data-go]") > hidden.index("WhatsApp") and hidden.endswith("</script>\n</body></html>")
+    # A page without partner links, or without </body>, is not touched.
+    assert hide_partner_links('<body><a href="/">x</a></body>') == '<body><a href="/">x</a></body>'
+    assert hide_partner_links('<a href="https://tp.media/r" rel="sponsored">x</a>') == '<a href="https://tp.media/r" rel="sponsored">x</a>'
+
+
+def test_built_pages_carry_no_partner_address_in_an_href(config):
+    with Storage(config.db_path) as storage:
+        storage.save_quotes([make_quote(25, NOV + timedelta(days=20))])
+    build_site(config, "12345", now=NOW)
+    for path in config.website.output_dir.rglob("*.html"):
+        page = path.read_text(encoding="utf-8")
+        assert not re.search(r'href="[^"]*"[^>]*\bsponsored\b|\bsponsored\b[^>]*href="', page), path
+    home = (config.website.output_dir / "index.html").read_text(encoding="utf-8")
+    assert 'data-go="https://tp.media/r?marker=12345.website' in home
 
 
 def test_main_page_names_the_picture_for_link_previews(config):

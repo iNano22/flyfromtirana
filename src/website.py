@@ -142,27 +142,68 @@ def build_site(config: Config, marker: str, *, out_dir: Path | None = None,
         guides = site_guides(config, language)
         folder = out_dir / language_folder(config, language)
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / "index.html").write_text(
-            render_site(offers, config, links, updated_at=updated_at, now=now, guides=guides, language=language),
-            encoding="utf-8")
+        write_page(folder / "index.html",
+                   render_site(offers, config, links, updated_at=updated_at, now=now, guides=guides,
+                               language=language))
         # One page per city guide: /milan/index.html, so its address is /milan/.
         for guide in guides.values():
             (folder / guide.slug).mkdir(exist_ok=True)
-            (folder / guide.slug / "index.html").write_text(
-                render_guide_page(guide, guides, offers, config, links, updated_at=updated_at, now=now,
-                                  language=language),
-                encoding="utf-8")
+            write_page(folder / guide.slug / "index.html",
+                       render_guide_page(guide, guides, offers, config, links, updated_at=updated_at, now=now,
+                                         language=language))
         # The page for an address that doesn't exist: /404.html, /en/404.html, ...
-        (folder / "404.html").write_text(render_not_found(config, language), encoding="utf-8")
+        write_page(folder / "404.html", render_not_found(config, language))
         (folder / PRIVACY_SLUG).mkdir(exist_ok=True)
-        (folder / PRIVACY_SLUG / "index.html").write_text(render_privacy(config, links, now=now, language=language),
-                                                          encoding="utf-8")
+        write_page(folder / PRIVACY_SLUG / "index.html", render_privacy(config, links, now=now, language=language))
         log.info("[%s] %d route(s) on the page, %d of them deals, %d city page(s)", language, len(offers),
                  sum(o.is_deal for o in offers), len(guides))
     write_sitemap(out_dir, config, now)
     copy_photos(out_dir)
     (out_dir / ".nojekyll").touch()  # harmless elsewhere; GitHub Pages needs it to serve the files as they are
     return out_dir / "index.html"
+
+
+# A partner link in the page: an <a ...> tag whose rel says "sponsored" (every affiliate link
+# has rel="noopener sponsored"). Group 1 is the tag up to its href, 2 the address, 3 the rest.
+_PARTNER_LINK = re.compile(r'<a\b([^>]*?)\shref="([^"]*)"([^>]*)>')
+
+# Puts the addresses back as soon as the page is read, in a real browser. It runs at the end of
+# the page, when every link above it exists; the site's other scripts look at a link's address
+# only when it is tapped (SubID, trip box, analytics), so they still see the full address.
+_RESTORE_LINKS = ("<script>document.querySelectorAll('a[data-go]').forEach(function (a) "
+                  "{ a.setAttribute('href', a.getAttribute('data-go')); a.removeAttribute('data-go'); });</script>")
+
+
+def hide_partner_links(page: str) -> str:
+    """Take the affiliate addresses out of the page's plain HTML; a script in the page puts them back.
+
+    Why: each page holds ~190 Travelpayouts links. A crawler that follows every link (one did
+    on 25 Nov 2026: 941 "clicks" in a day, no visitors) inflates the stats and can look like
+    click fraud to the partners. Such crawlers read the HTML and don't run scripts, so here a
+    partner link keeps its address in data-go="..." instead of href="...", and a one-line script
+    at the end of the page moves it back into href. A visitor's browser runs that script before
+    anyone can tap, so nothing changes for people. Links that aren't sponsored are left alone.
+    """
+    def swap(match: re.Match[str]) -> str:
+        before, address, after = match.groups()
+        if not re.search(r'\brel="[^"]*\bsponsored\b', before + after):
+            return match.group(0)
+        return f'<a{before} data-go="{address}"{after}>'
+
+    hidden = _PARTNER_LINK.sub(swap, page)
+    if hidden == page:
+        return page
+    # The script goes just before </body>, after every link. A page without </body> keeps its
+    # links as they were: better counted by a bot than broken for people.
+    end = hidden.rfind("</body>")
+    if end == -1:
+        return page
+    return hidden[:end] + _RESTORE_LINKS + "\n" + hidden[end:]
+
+
+def write_page(path: Path, page: str) -> None:
+    """Write one page of the site, with its partner links hidden from crawlers."""
+    path.write_text(hide_partner_links(page), encoding="utf-8")
 
 
 def copy_photos(out_dir: Path) -> None:
