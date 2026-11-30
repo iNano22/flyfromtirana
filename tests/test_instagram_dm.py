@@ -13,8 +13,9 @@ import pytest
 
 from src import instagram_dm
 from src.config import load_config
-from src.instagram_dm import (TEXTS, DMBot, WebhookServer, Writer, asks_for_deals, deals_reply, look_up_prices,
-                              mentions_dates, price_table, signature_ok, split_message, unknown_prices)
+from src.instagram_dm import (TEXTS, DMBot, WebhookServer, Writer, asks_for_deals, deals_reply, has_link,
+                              look_up_prices, mentions_dates, owner_notifier, price_table, signature_ok,
+                              split_message, unknown_prices, without_links)
 from src.meta import GRAPH_URL, MetaClient, MetaError
 from src.storage import Storage
 from tests.conftest import NOW, FakeResponse, FakeSession, seed_history
@@ -36,8 +37,9 @@ def config(tmp_path):
 class FakeMeta:
     """Stands in for MetaClient: remembers what the bot sent."""
 
-    def __init__(self, fail: bool = False):
+    def __init__(self, fail: bool = False, refuse_links: bool = False):
         self.sent: list[tuple[str, str]] = []
+        self.refuse_links = refuse_links   # like Meta when the account may not send links (subcode 2534122)
         self.private_replies: list[tuple[str, str]] = []   # (the comment's id, the text)
         self.public_replies: list[tuple[str, str]] = []    # answers under a comment: (its id, the text)
         self.typing: list[str] = []
@@ -46,6 +48,9 @@ class FakeMeta:
     def send_instagram_message(self, recipient, text):
         if self.fail:
             raise MetaError("Meta refused the call")
+        if self.refuse_links and has_link(text):
+            raise MetaError("Meta refused the call (HTTP 400, code 508, subcode 2534122): Invalid message id",
+                            508, 2534122)
         self.sent.append((recipient, text))
         return f"bot-mid-{len(self.sent)}"
 
@@ -610,3 +615,58 @@ def test_the_bot_stays_off_without_its_variables(config):
     assert instagram_dm.start(config, threading.Event(), env={"META_PAGE_TOKEN": "x"}) is None
     off = replace(config, instagram_dm=replace(config.instagram_dm, enabled=False))
     assert instagram_dm.start(off, threading.Event(), env=dict.fromkeys(instagram_dm.REQUIRED_ENV, "x")) is None
+
+
+# --- when Meta stops the account sending links ------------------------------------------
+
+def test_without_links_takes_the_addresses_out_and_points_to_the_profile():
+    claude = "Milano nga €19 më 20 Nën 👉 https://flyfromtirana.al/milan/?utm_source=igdm"
+    assert without_links(claude) == f"Milano nga €19 më 20 Nën\n\n{TEXTS['link_in_bio']}"
+
+    oferta = "✈️ Milano €19\n\n👉 Të gjitha datat dhe rezervimi:\nhttps://flyfromtirana.al/?utm_source=igdm\n\n💬 Shkruaj OFERTA"
+    stripped = without_links(oferta)
+    assert not has_link(stripped)
+    assert stripped == f"✈️ Milano €19\n\n{TEXTS['link_in_bio']}\n\n💬 Shkruaj OFERTA"
+
+    assert has_link("shiko flyfromtirana.al/milan/") and has_link("t.me/flyfromtirana_bot")
+    assert not has_link("Milano nga €19.50 më 20.11")
+
+
+def test_a_refused_link_is_sent_again_without_it_and_the_owner_hears_once(config):
+    meta, told = FakeMeta(refuse_links=True), []
+    bot = DMBot(config, meta, FakeWriter(), clock=lambda: NOW, notify=told.append)
+    bot.handle_payload(delivery(text_event("Sa kushton Milano?", mid="m1")))
+    bot.handle_payload(delivery(text_event("Po Roma?", mid="m2", person="IGSID-2")))
+
+    assert [person for person, _ in meta.sent] == [PERSON, "IGSID-2"]
+    assert all(not has_link(text) and TEXTS["link_in_bio"] in text for _, text in meta.sent)
+    assert len(told) == 1 and "refusing links" in told[0]
+
+    meta.refuse_links = False   # the owner's review went through
+    bot.handle_payload(delivery(text_event("Po Paris?", mid="m3", person="IGSID-3")))
+    assert has_link(meta.sent[-1][1])
+    assert len(told) == 2 and "again" in told[1]
+
+
+def test_other_refusals_are_not_sent_again(config):
+    meta, told = FakeMeta(fail=True), []
+    DMBot(config, meta, FakeWriter(), clock=lambda: NOW, notify=told.append).handle_payload(
+        delivery(text_event("Sa kushton Milano?")))
+
+    assert meta.sent == [] and told == []
+
+
+def test_a_failing_owner_message_does_not_stop_the_reply(config):
+    def broken(text):
+        raise RuntimeError("Telegram is down")
+    meta = FakeMeta(refuse_links=True)
+    DMBot(config, meta, FakeWriter(), clock=lambda: NOW, notify=broken).handle_payload(
+        delivery(text_event("Sa kushton Milano?")))
+
+    assert len(meta.sent) == 1
+
+
+def test_the_owner_is_told_in_the_alert_chat_else_the_drafts_chat():
+    assert owner_notifier({}) is None
+    assert owner_notifier({"TELEGRAM_BOT_TOKEN": "t"}) is None
+    assert owner_notifier({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_DRAFTS_CHAT_ID": "42"}) is not None

@@ -62,6 +62,7 @@ from src.formatter import WORDS, format_dates, format_price
 from src.growth import join_link
 from src.meta import MetaClient, MetaError
 from src.storage import Storage
+from src.telegram import TelegramClient
 from src.website import build_offers, page_url, site_base_url, site_guides
 
 log = logging.getLogger("flyfromtirana.instagram_dm")
@@ -97,6 +98,8 @@ PLACEHOLDER = "[a photo, voice message or post]"   # what is kept for a message 
 TEXTS = {
     "not_text": ("Përshëndetje! 🙂 Lexoj vetëm mesazhe me shkrim. Më shkruaj qytetin ku do të shkosh "
                  "dhe kur, e të them çmimin më të mirë nga Tirana."),
+    # Ends a reply that had to go without its link: Meta stopped the account sending links (send()).
+    "link_in_bio": "🔗 Linkun për rezervim e gjen te profili ynë, @flyfromtirana.",
     "error": "Më fal, s'po arrij të përgjigjem tani. Çmimet e fundit nga Tirana i gjen këtu: {site}",
     # The reply to "OFERTA" (deals_reply): its first line, its last lines, and what it says without prices.
     "deals_top": "✈️ OFERTAT E DITËS nga Tirana\nVajtje, për person",
@@ -468,7 +471,7 @@ class DMBot:
     """Everything here runs in the one replying thread (`work`): the pending dict needs no lock."""
 
     def __init__(self, config: Config, meta: MetaClient, writer: Writer, *,
-                 clock: Callable[[], datetime] | None = None):
+                 clock: Callable[[], datetime] | None = None, notify: Callable[[str], None] | None = None):
         self.config = config
         self.settings = config.instagram_dm
         self.meta = meta
@@ -480,6 +483,10 @@ class DMBot:
         # reply to a question the person has since added to is thrown away and written again.
         self.drain: Callable[[], None] | None = None
         self.answering = False
+        # Tells the owner (their Telegram chat, set by start()) when Meta stops the account sending
+        # links, and when links go through again. None = only the log says so.
+        self.notify = notify
+        self.links_blocked_since: datetime | None = None
 
     def handle_payload(self, payload: dict) -> None:
         """One webhook delivery from Meta. It can carry several messages, from several people."""
@@ -537,6 +544,8 @@ class DMBot:
             recipient, mid = self.meta.send_instagram_private_reply(comment_id, reply)
         except MetaError as exc:
             log.error("Could not answer the comment of %s: %s", writer.get("username") or person, exc)
+            if exc.links_blocked:
+                self.links_refused()
             return
         # Saved under the person's chat, so the message's echo is known as the bot's, not the owner's.
         storage.save_dm(mid or f"bot-{uuid.uuid4()}", recipient or person, "assistant", reply, self.clock())
@@ -649,12 +658,52 @@ class DMBot:
         for part in parts:
             try:
                 mid = self.meta.send_instagram_message(person, part)
+                if has_link(part):
+                    self.links_work()
             except MetaError as exc:
-                log.error("Could not send the reply to %s: %s", person, exc)
-                return
+                if not (exc.links_blocked and has_link(part)):
+                    log.error("Could not send the reply to %s: %s", person, exc)
+                    return
+                # Meta won't take links from the account right now: the same reply without them.
+                self.links_refused()
+                part = without_links(part)
+                try:
+                    mid = self.meta.send_instagram_message(person, part)
+                except MetaError as again:
+                    log.error("Could not send the reply to %s, even without its links: %s", person, again)
+                    return
+                log.warning("Sent %s the reply without its links (Meta refuses links from the account)", person)
             # Saved before the next webhook is read, so its echo is known as the bot's, not the owner's.
             storage.save_dm(mid or f"bot-{uuid.uuid4()}", person, "assistant", part, self.clock())
         log.info("Answered %s (%d characters)", person, len(text))
+
+    def links_refused(self) -> None:
+        """Meta refused a message for its link. The owner hears once, not with every reply."""
+        if self.links_blocked_since is not None:
+            return
+        self.links_blocked_since = self.clock()
+        log.error("Meta refuses links from the Instagram account (subcode 2534122): replies go without them")
+        self.tell_owner("⚠️ <b>Instagram is refusing links from @flyfromtirana.</b>\n"
+                        "Meta usually does this when it suspects spam. Open the Instagram app → "
+                        "Settings → Account status and ask for a review.\n"
+                        "Until then the bot sends its replies without links, pointing people to the profile.")
+
+    def links_work(self) -> None:
+        """A message with a link went through: if links were blocked, they work again."""
+        if self.links_blocked_since is None:
+            return
+        since, self.links_blocked_since = self.links_blocked_since, None
+        log.info("Meta takes links from the Instagram account again")
+        self.tell_owner("✅ <b>Instagram takes links from @flyfromtirana again.</b> They had been refused since "
+                        f"{since:%d %b %H:%M} UTC. The bot's replies carry their links again.")
+
+    def tell_owner(self, text: str) -> None:
+        if self.notify is None:
+            return
+        try:
+            self.notify(text)
+        except Exception as exc:   # a message to the owner that can't go must never stop the replies
+            log.error("Could not tell the owner: %s", exc)
 
 
 def split_message(text: str, limit: int = INSTAGRAM_TEXT_BYTES) -> list[str]:
@@ -676,6 +725,40 @@ def split_message(text: str, limit: int = INSTAGRAM_TEXT_BYTES) -> list[str]:
     if current.strip():
         parts.append(current)
     return parts
+
+
+# A web address in a reply: with http(s):// or www., or a bare name like flyfromtirana.al/milan/ or t.me/x.
+LINK = re.compile(r"(?:https?://|www\.)\S+|\b[\w-]+(?:\.[\w-]+)*\.(?:al|com|net|org|me|io|eu)\b(?:/\S*)?",
+                  re.IGNORECASE)
+
+
+def has_link(text: str) -> bool:
+    return bool(LINK.search(text))
+
+
+def without_links(text: str) -> str:
+    """The reply with its web addresses taken out, and a last line that sends the person to our profile.
+
+    For when Meta has stopped the account sending links (it refuses any message with one): the
+    person still gets the prices. A line left with only "👉" after its link is cut short, and a line like
+    "👉 rezervimi:" whose link was on the next line becomes the profile line itself.
+    """
+    lines, pointed = [], False
+    for line in text.splitlines():
+        if not LINK.search(line):
+            lines.append(line)
+            continue
+        line = LINK.sub("", line).rstrip(" :👉→-–—")
+        if line.strip():
+            lines.append(line)
+        elif lines and lines[-1].rstrip().endswith(":") and not pointed:   # "rezervimi:" above its link
+            lines[-1] = TEXTS["link_in_bio"]
+            pointed = True
+    while lines and not lines[-1].strip():   # no empty lines left at the end
+        lines.pop()
+    if not pointed:
+        lines += ["", TEXTS["link_in_bio"]]
+    return "\n".join(lines).strip()
 
 
 # --- the webhook --------------------------------------------------------------------------
@@ -769,6 +852,17 @@ def handle(bot: DMBot, payload: dict) -> None:
         log.exception("Could not handle a webhook delivery")
 
 
+def owner_notifier(env: Mapping[str, str]) -> Callable[[str], None] | None:
+    """Sends a message to the owner's Telegram chat (TELEGRAM_ALERT_CHAT_ID, or else
+    TELEGRAM_DRAFTS_CHAT_ID), with the channel's bot. None when neither is set."""
+    token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat = env.get("TELEGRAM_ALERT_CHAT_ID", "").strip() or env.get("TELEGRAM_DRAFTS_CHAT_ID", "").strip()
+    if not (token and chat):
+        return None
+    client = TelegramClient(token, chat)
+    return lambda text: client.send_message(text)
+
+
 def start(config: Config, stop: threading.Event, env: Mapping[str, str] = os.environ) -> WebhookServer | None:
     """Start the webhook server and the replying thread (src/scheduler.py). None when the bot is off."""
     if not config.instagram_dm.enabled:
@@ -780,7 +874,7 @@ def start(config: Config, stop: threading.Event, env: Mapping[str, str] = os.env
         return None
     meta = MetaClient(env["META_PAGE_TOKEN"].strip())
     writer = Writer(config.instagram_dm, anthropic.Anthropic(api_key=env["ANTHROPIC_API_KEY"].strip()))
-    bot = DMBot(config, meta, writer)
+    bot = DMBot(config, meta, writer, notify=owner_notifier(env))
     try:
         server = WebhookServer(("0.0.0.0", PORT), env["META_VERIFY_TOKEN"].strip(), env["META_APP_SECRET"].strip())
     except OSError as exc:

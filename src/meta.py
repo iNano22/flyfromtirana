@@ -33,10 +33,23 @@ CONTAINER_WAIT_SECONDS = 3
 VIDEO_CHECKS = 60
 VIDEO_WAIT_SECONDS = 5
 TOKEN_ERROR_CODE = 190   # Meta's code for an invalid or expired token
+# Meta's answer when the Instagram account may not send links for now ("Invalid message id", code 508).
+# It comes after Meta suspects spam; the owner lifts it with a review in the Instagram app (seen 26-28 Nov 2026).
+LINKS_BLOCKED_SUBCODE = 2534122
 
 
 class MetaError(Exception):
-    """Meta refused the call, or could not be reached."""
+    """Meta refused the call, or could not be reached. `code` and `subcode` are Meta's numbers, when it gave them."""
+
+    def __init__(self, text: str, code: int | None = None, subcode: int | None = None):
+        super().__init__(text)
+        self.code = code
+        self.subcode = subcode
+
+    @property
+    def links_blocked(self) -> bool:
+        """Meta refused the message because the account may not send links right now."""
+        return self.subcode == LINKS_BLOCKED_SUBCODE
 
 
 class MetaClient:
@@ -271,5 +284,5 @@ class MetaClient:
                    f"{error.get('message', 'no details')}"
             if error.get("code") == TOKEN_ERROR_CODE:
                 text += " — META_PAGE_TOKEN is no longer valid; make a new one (README: Instagram and Facebook posts)"
-            raise MetaError(text)
+            raise MetaError(text, error.get("code"), error.get("error_subcode"))
         return body

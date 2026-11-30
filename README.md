@@ -955,6 +955,14 @@ and sends the reply. Settings are under `instagram_dm` in config.yaml.
   set it to "" for no public answer.
   This needs step 8 of the setup below.
 
+- **When Instagram stops the account sending links.** Meta sometimes does this when it
+  suspects spam (it happened 26–28 Nov 2026): every message with a link is refused with
+  "Invalid message id" (code 508, subcode 2534122). The bot then sends the same reply
+  without the link, with a line pointing to the profile (so keep the site's link in the
+  bio), and tells you once in Telegram (`TELEGRAM_ALERT_CHAT_ID`, or else
+  `TELEGRAM_DRAFTS_CHAT_ID`). Lift it in the Instagram app: Settings → Account status →
+  ask for a review. When a reply with a link goes through again, Telegram says so too.
+
 - **The owner takes over.** When you answer someone yourself in the Instagram app, the
   bot keeps quiet with that person for `owner_pause_hours` (12). Turn off Instagram's
   own automatic replies (Instant replies) so they don't count as you.

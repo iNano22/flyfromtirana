@@ -95,6 +95,18 @@ def test_facebook_post_sends_the_picture_address_and_the_text():
     assert session.calls[1]["data"] == {"url": "https://x/feed.jpg", "message": "Rezervo: https://a.b/?x=1&y=2"}
 
 
+def test_a_refusal_carries_metas_code_and_subcode():
+    def handler(method, url, kwargs):
+        if url.endswith("/me"):
+            return FakeResponse(200, ME)
+        return FakeResponse(400, {"error": {"message": "Invalid message id", "code": 508, "error_subcode": 2534122}})
+    with pytest.raises(MetaError) as refused:
+        MetaClient(TOKEN, FakeSession(handler)).send_instagram_message("IGSID-1", "https://flyfromtirana.al/")
+
+    assert (refused.value.code, refused.value.subcode) == (508, 2534122)
+    assert refused.value.links_blocked
+
+
 def test_refusal_becomes_a_meta_error_with_metas_message():
     session = FakeSession(graph_handler(facebook_ok=False))
     with pytest.raises(MetaError, match=r"code 100\): Invalid parameter"):
