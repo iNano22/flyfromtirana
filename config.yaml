@@ -256,6 +256,8 @@ website:
       # (https://aviasales.tp.st/XXen6cDo?u={url}) dropped the SubID.
       wrapper: "https://tp.media/r?marker={marker}.{sub_id}&trs=583818&p=4114&campaign_id=100&u={url}"
     partners:
+      hotel:                                          # Stay22, campaign "website" (see links.partners.hotel)
+        url: "https://www.stay22.com/allez/roam?aid=STAY22_AID&address={city_en}&checkin={checkin}&checkout={checkout}&adults=1&campaign={sub_id}"
       esim:
         url: "https://airalo.tp.st/3G2AG28z"          # Airalo
       insurance:
@@ -302,10 +304,14 @@ links:
   # Or paste a ready-made link from the Travelpayouts link generator as url, with no wrapper.
   partners:
     hotel:
-      # Hotellook closed in Oct 2025. Join Booking.com / Trip.com / Agoda in Travelpayouts, e.g.:
-      #   url: "https://www.booking.com/searchresults.html?ss={city_en}&checkin={checkin}&checkout={checkout}"
-      #   wrapper: "https://tp.media/r?marker={marker}&trs=YOUR_PROJECT_ID&p=PROGRAM_ID&campaign_id=CAMPAIGN_ID&u={url}"
-      url: ""
+      # Stay22 (hub.stay22.com), not Travelpayouts: Travelpayouts opens its hotel programs
+      # (Booking.com, Expedia, ...) only after three months of steady traffic. Stay22's "allez"
+      # link sends the visitor to a hotel search for the city and dates on whichever site
+      # converts best for them (Booking.com, Expedia, Hotels.com, Vrbo...). aid = your Stay22
+      # affiliate ID (Hub -> Settings); campaign = which channel earned the click, shown in the
+      # Stay22 Hub (underscores only, a "-" splits it in two). Check-in is the flight's date,
+      # check-out the return flight's or three nights later. Empty url = no hotel links.
+      url: "https://www.stay22.com/allez/roam?aid=STAY22_AID&address={city_en}&checkin={checkin}&checkout={checkout}&adults=1&campaign={sub_id}"
       wrapper: ""
     esim:
       url: "https://airalo.tp.st/kR78iHcI"   # Airalo, generated in Travelpayouts (Tools -> Links)

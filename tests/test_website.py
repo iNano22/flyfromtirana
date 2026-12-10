@@ -37,6 +37,14 @@ def with_premium(config):
     return replace(config, premium=replace(config.premium, enabled=True, free_delay_hours=6))
 
 
+def without_hotels(config):
+    """The same config with no hotel link, for the Telegram posts and the site alike."""
+    def off(links):
+        return replace(links, partners=dict(links.partners, hotel=LinkTemplate()))
+    return replace(config, links=off(config.links),
+                   website=replace(config.website, links=off(config.website.links)))
+
+
 def premium_posted(storage, destination, depart, price, hours_ago):
     storage.record_post(PREMIUM_CHANNEL, make_quote(price, depart, destination=destination),
                         price_band(price, 10), posted_at=NOW - timedelta(hours=hours_ago))
@@ -429,6 +437,7 @@ def test_route_without_a_photo_gets_a_plain_card(config, storage):
 
 def test_build_copies_the_photos_and_shows_no_credits(config, storage):
     two_routes(storage)
+    config = without_hotels(config)   # the hotel card's photo needs a credit (next test)
     index = build_site(config, "12345", now=NOW)
     out = config.website.output_dir
     assert (out / "img" / "dest" / "bgy.webp").exists()
@@ -560,8 +569,12 @@ def test_service_card_without_a_link_is_left_out(config, storage):
     two_routes(storage)
     page = render_site(build_offers(config, storage, NOW), config, LinkBuilder(config.links, "1"),
                        updated_at=NOW, now=NOW)
-    assert "img/services/hotel.webp" not in page       # config.yaml has no hotel link yet
+    assert "img/services/hotel.webp" in page            # config.yaml has a hotel link (Stay22)
     assert "img/services/esim.webp" in page
+    off = without_hotels(config)
+    page = render_site(build_offers(off, storage, NOW), off, LinkBuilder(off.links, "1"),
+                       updated_at=NOW, now=NOW)
+    assert "img/services/hotel.webp" not in page        # no link, no card
 
 
 def test_analytics_counts_taps_on_telegram_deal_and_partner_links(config):
@@ -600,8 +613,15 @@ def test_trip_box_has_each_citys_links_for_after_a_flight_link(config, storage):
     assert milan["city"] == "Milano" and milan["guide"] == "milan/"          # the Albanian name, the city's page
     assert milan["tours"] == "https://www.getyourguide.com/milan-l139/?partner_id=ABC123&cmp=website"
     assert "milan-attractions" in milan["tickets"] and "welcomepickups.com%2Fmilan" in milan["transfer"]
-    # No hotel program yet: no hotel link for any city, and no line for it in the box.
-    assert "hotel" not in milan and 'data-trip="hotel"' not in page and 'data-trip="tours"' in page
+    # Hotels: Stay22's search for the city, from the flight's date for three nights, counted as "website".
+    assert milan["hotel"].startswith("https://www.stay22.com/allez/roam?aid=")
+    assert "address=Milan&checkin=2026-11-21&checkout=2026-11-24&adults=1&campaign=website" in milan["hotel"]
+    assert 'data-trip="hotel"' in page and 'data-trip="tours"' in page
+    # Without a hotel link: none for any city, and no line for it in the box.
+    off = without_hotels(config)
+    off_page = render_site(build_offers(off, storage, NOW), off, LinkBuilder(off.website.links, "12345"),
+                           updated_at=NOW, now=NOW, guides=guides)
+    assert "hotel" not in trip_data(off_page)["BGY"] and 'data-trip="hotel"' not in off_page
     # Inside the <script> block the links' "&" is written as JavaScript's code for it.
     assert "partner_id=ABC123\\u0026cmp=website" in page
     assert not PLACEHOLDER.search(page)
